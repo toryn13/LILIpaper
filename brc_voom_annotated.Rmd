@@ -1,0 +1,174 @@
+---
+title: "Untitled"
+output: html_document
+date: "2026-12-01"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## About this analysis
+
+Read this before using the data:
+
+* **Exploratory.** This is adipose RNA-seq from a Life (lifestyle) vs Lira
+  (liraglutide) study, sampled at visits 3, 8 and 10. The paper's conclusions do not
+  rest on this dataset. It was reported as exploratory.
+* **RNA quality was low**, as stated in the paper. Expect noisy libraries and
+  modest power. Treat individual DE genes as leads to follow up, not findings.
+* **Results depend on the low-count filter** (see the filter chunk). Changing how
+  many low-expressed genes are kept changes the number of DE genes noticeably.
+* **The analysis reported is limma-voom with `duplicateCorrelation`** (last chunk).
+  The edgeR quasi-likelihood chunk was an exploratory comparison and was not used.
+* **Files needed:** `T2.csv` (sample sheet) and `brc_counts2.csv` (counts, genes x
+  samples, Entrez IDs in the first column).
+
+
+## Import and sample information
+
+```{r}
+library(edgeR)
+library(limma)
+library(org.Hs.eg.db)
+#import the data
+# T2.csv: one row per library. Rows must be in the SAME ORDER as the sample columns
+# of brc_counts2.csv. They are matched by position, not by name, so check the order
+# if either file is edited or re-exported.
+targets<-read.csv("T2.csv", header=T)
+
+# brc_counts2.csv: first column = Entrez gene ID, then one column per library.
+brc<-read.csv("brc_counts2.csv", header =T)
+brc<- data.frame(brc[,-1], row.names = brc[,1])
+
+# subject_1 is the subject ID used for blocking. T2's first "subject" column holds
+# the wet-lab numbering, which is inconsistent, and is deliberately not used.
+subject<-(targets$subject_1)
+# rep marks re-prepped libraries from the same subject and visit. It is not used in the
+# model: re-preps enter as separate samples and are tied to their subject only via
+# block = subject in duplicateCorrelation (see last chunk). Summing them with
+# edgeR::sumTechReps() is the more conventional option. Keeping them separate gives
+# them slightly more weight than independent information would justify.
+rep<-(targets$rep)
+treat<-(targets$group)
+visit<-(targets$visit)
+# sampleID is built but not used. Column names come from the counts file headers
+# (read.csv adds an "X" before names that start with a digit).
+sampleID<-paste0(subject,"_", treat,"_", visit,"_",rep)
+# One level per treatment x visit combination, e.g. Life_3, Lira_10
+treat_group<-factor(paste0(treat,"_", visit))
+y <- DGEList(counts=brc)
+```
+
+## Design matrix
+
+```{r}
+# Cell-means design (no intercept): one coefficient per treatment x visit mean.
+# All comparisons are then specified explicitly as contrasts below.
+design<-model.matrix(~0+treat_group)
+colnames(design)<-levels(treat_group)
+```
+
+## Gene annotation
+
+```{r}
+#gene annotation
+# Map Entrez IDs to gene symbols. select() can return more than one symbol per ID.
+geneid <- rownames(y)
+genes <- AnnotationDbi::select(org.Hs.eg.db, keys=geneid, columns=c("SYMBOL"),  keytype="ENTREZID")
+dup <- genes$ENTREZID[duplicated(genes$ENTREZID)]
+# Prints IDs with more than one mapping (inspection only)
+genes[genes$ENTREZID %in% dup,][1:10,]
+# match() keeps the first mapping for each ID, giving one row per gene in count-table order
+mat <- match(geneid, genes$ENTREZID)
+genes <- genes[mat,]
+genes[genes$ENTREZID %in% dup,][1:5,]
+y$genes <- genes
+```
+
+## Contrasts, filtering and normalisation
+
+```{r}
+#make the contrast table
+# Naming: "A vs B" / "diffX_Y" = first minus second, so positive logFC = higher in the
+# first-named group or visit.
+#   lifediff*, liradiff*  : change over time within each arm
+#   liravslife*           : Lira - Life at each visit (liravslife3 = baseline check;
+#                           ideally few or no DE genes)
+# Note: Life_10 - Life_3 is not included; add lifediff10_3=Life_10-Life_3 if needed.
+con<-makeContrasts(
+lifediff10_8=Life_10-Life_8,
+lifediff8_3=Life_8-Life_3,
+liradiff10_8=Lira_10-Lira_8,
+liradiff8_3=Lira_8-Lira_3,
+liradiff10_3=Lira_10-Lira_3,
+liravslife10=Lira_10-Life_10,
+liravslife8=Lira_8-Life_8,
+liravslife3=Lira_3-Life_3,levels=(design))
+
+#remove low counts and normalize
+# Keep genes with CPM > 0.25 in more than 10 libraries. 0.25 CPM is about 5 reads at
+# 20 M reads per library, so this is a lenient threshold. It was chosen deliberately to
+# keep lower-expressed genes, and DE results are sensitive to it: a stricter filter
+# (e.g. edgeR::filterByExpr) gives fewer DE genes. With low-quality RNA, look at the raw
+# counts of any low-expressed DE gene before relying on it.
+keep<-rowSums(cpm(y) > 0.25) > 10
+y <- y[keep, , keep.lib.sizes=FALSE]   # recompute library sizes after filtering
+summary(keep)
+# TMM normalisation factors (corrects for composition differences between libraries)
+y <- calcNormFactors(y)
+```
+
+## edgeR quasi-likelihood (exploratory comparison, not reported)
+
+```{r}
+# NOT the analysis used. This edgeR QL model has no subject term, so it treats every
+# library as independent and ignores the repeated measures within subjects. Kept only
+# as a rough comparison with the limma results below.
+y <- estimateDisp(y, design, robust=TRUE)
+plotBCV(y)      # biological coefficient of variation vs abundance; high BCV = noisy data
+fit <- glmQLFit(y, design, robust=TRUE)
+plotQLDisp(fit)
+```
+
+```{r}
+# Only the two between-arm contrasts are tested here
+res_liravslife10 <- glmQLFTest(fit, contrast=con[,"liravslife10"])
+res_liravslife8<- glmQLFTest(fit, contrast=con[,"liravslife8"])
+is.de1 <- decideTests(res_liravslife10,adjust.method="BH")
+is.de2 <- decideTests(res_liravslife8,adjust.method="BH")
+summary(is.de1)
+summary(is.de2)
+```
+
+## limma-voom with duplicateCorrelation (analysis used)
+
+```{r}
+#duplicate correlation and double voom
+# Subjects contribute samples at several visits, so samples from the same person are
+# correlated. limma handles this by treating subject as a block and estimating one
+# consensus within-subject correlation shared by all genes.
+#
+# Why voom is run twice:
+#  1. voom calculates precision weights from a model fit. At this point no correlation
+#     estimate exists, so the first fit treats all samples as independent.
+#  2. duplicateCorrelation estimates the within-subject correlation from that output.
+#  3. voom is re-run with block + correlation, so the weights reflect the paired design.
+# limma's guidance also re-runs duplicateCorrelation after step 3. That is skipped here,
+# so the final fit uses the correlation from step 2. The difference is usually small.
+v <- voom(y, design, plot = TRUE)   # plot: mean-variance trend used to set the weights
+cor=duplicateCorrelation(v,design,block=subject)   # note: `cor` masks base::cor in this session
+v <- voom(y, design, block=subject, correlation =
+cor$consensus)
+# cor$consensus = estimated within-subject correlation (print it to report it)
+fit=lmFit(v,design,block=subject, correlation=cor$consensus)   # overwrites the edgeR `fit` above
+fit2=contrasts.fit(fit,con)
+# robust = TRUE limits the influence of outlier variances on the empirical Bayes
+# moderation (useful with noisy, low-quality libraries)
+fit2=eBayes(fit2, robust=TRUE)
+# BH-adjusted p < 0.05 (default) per contrast; -1 / 0 / 1 = down / NS / up
+dt<-decideTests(fit2,adjust.method="BH")
+
+summary(dt)
+# To export a contrast: topTable(fit2, coef = "liravslife10", number = Inf)
+```
