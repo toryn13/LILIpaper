@@ -10,7 +10,7 @@
 * **The analysis reported is limma-voom with `duplicateCorrelation`** (last chunk).
   The edgeR quasi-likelihood chunk was an exploratory comparison and was not used.
 * **Files needed:** `T2.csv` (sample sheet) and `brc_counts2.csv` (counts, genes x
-  samples, Entrez IDs in the first column). The R code can be found in `brc_voom.rmd`
+  samples, Entrez IDs in the first column). The R code can be found in `brc_voom_annotated.rmd`
 
 ## Olink proteomics
 
