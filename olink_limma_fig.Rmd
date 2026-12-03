@@ -1,0 +1,158 @@
+---
+title: "Olink cytokines: Life vs Lira, visits 3 / 8 / 10"
+output: word_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+Olink NPX values are already on a log2 scale, so they go straight into limma (no
+transformation, no voom). Visits: V3 = week 0 (baseline), V8 = week 12 (end of
+treatment), V10 = week 24 (end of washout).
+
+```{r libs}
+library(tidyverse)
+library(limma)
+library(cowplot)
+dir.create("results", showWarnings = FALSE)
+```
+
+## Import
+
+```{r import}
+cyto <- read_csv("cytokines.csv")
+
+cyto <- cyto %>%
+  filter(substr(Assay, 1, 3) != "CON") %>%                          # drop plate controls
+  mutate(Visit = factor(str_extract(Assay, "\\b\\w+$"),              # last word of Assay, e.g. "V8"
+                        levels = c("V3", "V8", "V10")),
+         Treat   = factor(Treat, levels = c("Life", "Lira")),
+         subject = factor(subject),
+         group   = factor(paste0(Treat, "_", Visit),
+                          levels = paste0(rep(c("Life", "Lira"), each = 3), "_", c("V3", "V8", "V10"))))
+
+# The 92 Olink assays are columns 2:93. Store their names so nothing below depends on position.
+assays <- names(cyto)[2:93]
+stopifnot(all(sapply(cyto[assays], is.numeric)))
+
+count(cyto, Treat, Visit)
+```
+
+## limma
+
+Each model uses a cell-means design (one coefficient per Treat x Visit), with subject
+as a block. `duplicateCorrelation` estimates one within-subject correlation shared by
+all 92 assays. That accounts for the same people being measured at several visits.
+
+As in the original analysis, there are two models: V3 vs V8 (treatment) and V8 vs V10
+(washout). The V8 Lira vs Life comparison appears in both, and the two results differ
+slightly because each model estimates its own variance and correlation.
+
+```{r limma_fn}
+run_limma <- function(visits, contrasts, prefix) {
+  d <- cyto %>% filter(Visit %in% visits) %>% droplevels()
+  mat <- t(as.matrix(d[, assays]))                 # assays x samples
+  colnames(mat) <- paste(d$subject, d$group, sep = "_")
+
+  design <- model.matrix(~ 0 + group, data = d)
+  colnames(design) <- levels(d$group)
+
+  corfit <- duplicateCorrelation(mat, design, block = d$subject)
+  cat(prefix, "- within-subject correlation:", round(corfit$consensus, 3), "\n")
+
+  fit <- lmFit(mat, design, block = d$subject, correlation = corfit$consensus)
+  cm  <- makeContrasts(contrasts = contrasts, levels = design)
+  colnames(cm) <- names(contrasts)
+  fit2 <- eBayes(contrasts.fit(fit, cm))
+
+  # One CSV per contrast, all assays, BH-adjusted p-values
+  for (cn in colnames(cm)) {
+    write.csv(topTable(fit2, coef = cn, number = Inf),
+              file.path("results", paste0(prefix, "_", cn, ".csv")))
+  }
+  print(summary(decideTests(fit2)))
+  invisible(fit2)
+}
+```
+
+```{r limma_treatment}
+# Names are "first minus second": positive logFC = higher in the first-named group/visit
+fit_treat <- run_limma(
+  visits = c("V3", "V8"),
+  contrasts = c(Life_V8vsV3   = "Life_V8 - Life_V3",
+                Lira_V8vsV3   = "Lira_V8 - Lira_V3",
+                LiraVsLife_V3 = "Lira_V3 - Life_V3",
+                LiraVsLife_V8 = "Lira_V8 - Life_V8"),
+  prefix = "treatment")
+```
+
+```{r limma_washout}
+fit_wash <- run_limma(
+  visits = c("V8", "V10"),
+  contrasts = c(Life_V10vsV8   = "Life_V10 - Life_V8",
+                Lira_V10vsV8   = "Lira_V10 - Lira_V8",
+                LiraVsLife_V8  = "Lira_V8 - Life_V8",
+                LiraVsLife_V10 = "Lira_V10 - Life_V10"),
+  prefix = "washout")
+```
+
+## Figure: trajectories for selected cytokines
+
+Each panel shows mean ± SE (solid) with individual subjects (dashed, faint). V8 is
+plotted twice, as the end of the treatment phase and the start of the washout phase.
+For the start of washout, the mean uses only subjects who have all three visits, as
+in the original figure. Set `washout_complete_only <- FALSE` to use everyone.
+
+```{r plot_data}
+washout_complete_only <- TRUE
+
+long <- cyto %>%
+  select(subject, Treat, Visit, all_of(assays)) %>%
+  pivot_longer(all_of(assays), names_to = "cytokine", values_to = "NPX")
+
+complete_subjects <- cyto %>% count(subject) %>% filter(n == 3) %>% pull(subject)
+
+# Duplicate V8 into both phases
+phased <- bind_rows(
+  long %>% filter(Visit %in% c("V3", "V8"))  %>% mutate(phase = "Treatment"),
+  long %>% filter(Visit %in% c("V8", "V10")) %>% mutate(phase = "Washout")
+) %>% mutate(phase = factor(phase, levels = c("Treatment", "Washout")))
+
+summ <- phased %>%
+  filter(!(washout_complete_only & phase == "Washout" & Visit == "V8" &
+             !subject %in% complete_subjects)) %>%
+  group_by(cytokine, Treat, phase, Visit) %>%
+  summarise(mean = mean(NPX, na.rm = TRUE),
+            se   = sd(NPX, na.rm = TRUE) / sqrt(sum(!is.na(NPX))),
+            .groups = "drop")
+```
+
+```{r plot_fn}
+plot_cytokine <- function(cyt) {
+  ggplot(filter(summ, cytokine == cyt), aes(Visit, mean, group = Treat, colour = Treat)) +
+    geom_line(data = filter(phased, cytokine == cyt), aes(Visit, NPX, group = subject),
+              inherit.aes = FALSE, linetype = "dashed", alpha = 0.3, colour = "black") +
+    geom_errorbar(aes(ymin = mean - se, ymax = mean + se), width = 0.2) +
+    geom_line(linewidth = 0.8) +
+    scale_colour_manual(values = c(Life = "#000000", Lira = "#0000FF")) +
+    scale_x_discrete(labels = c(V3 = "0", V8 = "12", V10 = "24")) +
+    facet_grid(~ Treat + phase, scales = "free_x") +
+    labs(x = "Week", y = paste(cyt, "(NPX)")) +
+    theme_cowplot(12) +
+    theme(legend.position = "none", panel.spacing.x = unit(0.5, "lines"),
+          strip.background = element_blank())
+}
+```
+
+```{r figure4, fig.width = 12, fig.height = 8}
+fig4 <- plot_grid(plot_cytokine("MMP-10"), plot_cytokine("IL-10RB"),
+                  plot_cytokine("FGF-23"), plot_cytokine("Flt3L"),
+                  labels = c("A", "B", "C", "D"))
+fig4
+ggsave("results/newfig4.pdf", fig4, width = 12, height = 8)
+```
+
+```{r session}
+sessionInfo()
+```
